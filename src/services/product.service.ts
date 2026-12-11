@@ -133,14 +133,17 @@ export const productService = {
     files.forEach((file) => {
       formData.append("images", file);
     });
-    const res = await api.post<{ urls: string[] }>(
+    const res = await api.post<{ urls: Array<string | { url?: string }> }>(
       "/products/upload-images",
       formData,
       {
         headers: { "Content-Type": "multipart/form-data" },
       }
     );
-    return res?.data?.urls || [];
+    const rawUrls = res?.data?.urls || [];
+    return rawUrls
+      .map((item) => (typeof item === "string" ? item : item?.url || ""))
+      .filter(Boolean);
   },
 
   createCategory: async (data: {
