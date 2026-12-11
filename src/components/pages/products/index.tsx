@@ -278,10 +278,12 @@ export default function ProductsPage() {
   // Modals
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [pendingProductFiles, setPendingProductFiles] = useState<Record<string, File>>({});
   const [categoryModalOpen, setCategoryModalOpen] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState("");
   const [newCategoryDesc, setNewCategoryDesc] = useState("");
   const [newCategoryImage, setNewCategoryImage] = useState("");
+  const [pendingCategoryFile, setPendingCategoryFile] = useState<File | null>(null);
 
   // Product Form State
   const [formData, setFormData] = useState({
@@ -337,6 +339,8 @@ export default function ProductsPage() {
     keyword: debouncedSearch || undefined,
     categoryId: categoryFilter && categoryFilter !== "all" ? categoryFilter : undefined,
     status: visibilityFilter && visibilityFilter !== "all" ? visibilityFilter : undefined,
+    sortBy: "_id",
+    sortOrder: "desc",
   });
 
   const products = useMemo(() => productsData?.products || [], [productsData?.products]);
@@ -409,7 +413,27 @@ export default function ProductsPage() {
 
   // ==================== ACTIONS ====================
 
+  const clearPendingProductFiles = (filesMap: Record<string, File> = pendingProductFiles) => {
+    Object.keys(filesMap).forEach((url) => URL.revokeObjectURL(url));
+    setPendingProductFiles({});
+  };
+
+  const closeProductModal = () => {
+    clearPendingProductFiles();
+    setProductModalOpen(false);
+  };
+
+  const closeCategoryModal = () => {
+    if (pendingCategoryFile && newCategoryImage) {
+      URL.revokeObjectURL(newCategoryImage);
+    }
+    setPendingCategoryFile(null);
+    setNewCategoryImage("");
+    setCategoryModalOpen(false);
+  };
+
   const handleOpenCreateModal = () => {
+    clearPendingProductFiles();
     setEditingProduct(null);
     setFormData({
       name: "",
@@ -429,6 +453,7 @@ export default function ProductsPage() {
   };
 
   const handleEdit = (product: Product) => {
+    clearPendingProductFiles();
     setEditingProduct(product);
     const rawCategory = product.categoryId ?? product.category;
     const catId =
@@ -460,7 +485,7 @@ export default function ProductsPage() {
     setProductModalOpen(true);
   };
 
-  const handleProductImageUpload = async (
+  const handleProductImageUpload = (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const files = Array.from(e.target.files || []);
@@ -473,28 +498,34 @@ export default function ProductsPage() {
       return;
     }
 
-    const filesToUpload = files.slice(0, remainingSlots);
-    try {
-      const urls = await uploadImagesMutation.mutateAsync(filesToUpload);
-      if (urls.length === 0) {
-        showToast("Không nhận được đường dẫn ảnh từ Cloudinary", "error");
-        return;
-      }
-      setFormData((prev) => {
-        const merged = [...prev.images, ...urls];
-        return {
-          ...prev,
-          image: prev.image || merged[0] || "",
-          images: merged,
-        };
-      });
-      showToast(`Đã tải lên ${urls.length} ảnh lên Cloudinary!`);
-    } catch (err: any) {
-      showToast(err.message || "Tải ảnh lên thất bại", "error");
-    }
+    const filesToPreview = files.slice(0, remainingSlots);
+    const nextPending: Record<string, File> = {};
+    const previewUrls = filesToPreview.map((file) => {
+      const previewUrl = URL.createObjectURL(file);
+      nextPending[previewUrl] = file;
+      return previewUrl;
+    });
+
+    setPendingProductFiles((prev) => ({ ...prev, ...nextPending }));
+    setFormData((prev) => {
+      const merged = [...prev.images, ...previewUrls];
+      return {
+        ...prev,
+        image: prev.image || merged[0] || "",
+        images: merged,
+      };
+    });
   };
 
   const handleRemoveProductImage = (urlToRemove: string) => {
+    if (pendingProductFiles[urlToRemove]) {
+      URL.revokeObjectURL(urlToRemove);
+      setPendingProductFiles((prev) => {
+        const next = { ...prev };
+        delete next[urlToRemove];
+        return next;
+      });
+    }
     setFormData((prev) => {
       const nextImages = prev.images.filter((url) => url !== urlToRemove);
       const nextPrimary =
@@ -518,21 +549,59 @@ export default function ProductsPage() {
       return;
     }
 
-    const primaryImage = formData.image.trim() || formData.images[0] || "";
-    const allImages =
-      formData.images.length > 0
-        ? formData.images
-        : primaryImage
-        ? [primaryImage]
-        : [];
-
-    const payload = {
-      ...formData,
-      image: primaryImage || undefined,
-      images: allImages,
-    };
-
     try {
+      let resolvedImages = [...formData.images];
+      let resolvedPrimary = formData.image.trim();
+
+      const pendingUrls = resolvedImages.filter((url) =>
+        Boolean(pendingProductFiles[url])
+      );
+
+      if (pendingUrls.length > 0) {
+        const filesToUpload = pendingUrls.map((url) => pendingProductFiles[url]);
+        const uploadedUrls = await uploadImagesMutation.mutateAsync(filesToUpload);
+        if (uploadedUrls.length !== pendingUrls.length) {
+          showToast("Không nhận đủ đường dẫn ảnh từ Cloudinary", "error");
+          return;
+        }
+
+        const urlMap: Record<string, string> = {};
+        pendingUrls.forEach((blobUrl, idx) => {
+          urlMap[blobUrl] = uploadedUrls[idx];
+          URL.revokeObjectURL(blobUrl);
+        });
+
+        resolvedImages = resolvedImages.map((url) => urlMap[url] || url);
+        if (resolvedPrimary && urlMap[resolvedPrimary]) {
+          resolvedPrimary = urlMap[resolvedPrimary];
+        }
+
+        setPendingProductFiles((prev) => {
+          const next = { ...prev };
+          pendingUrls.forEach((blobUrl) => delete next[blobUrl]);
+          return next;
+        });
+        setFormData((prev) => ({
+          ...prev,
+          image: resolvedPrimary || resolvedImages[0] || "",
+          images: resolvedImages,
+        }));
+      }
+
+      const primaryImage = resolvedPrimary || resolvedImages[0] || "";
+      const allImages =
+        resolvedImages.length > 0
+          ? resolvedImages
+          : primaryImage
+          ? [primaryImage]
+          : [];
+
+      const payload = {
+        ...formData,
+        image: primaryImage || undefined,
+        images: allImages,
+      };
+
       if (editingProduct) {
         const id = editingProduct._id || (editingProduct.id as string);
         await updateProductMutation.mutateAsync({
@@ -544,7 +613,7 @@ export default function ProductsPage() {
         await createProductMutation.mutateAsync(payload);
         showToast(`Đã tạo sản phẩm "${formData.name}" thành công!`);
       }
-      setProductModalOpen(false);
+      closeProductModal();
     } catch (err: any) {
       showToast(err.message || "Lưu sản phẩm thất bại", "error");
     }
@@ -591,22 +660,27 @@ export default function ProductsPage() {
     }
   };
 
-  const handleCategoryImageUpload = async (
+  const handleCategoryImageUpload = (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
 
-    try {
-      const urls = await uploadImagesMutation.mutateAsync([file]);
-      if (urls[0]) {
-        setNewCategoryImage(urls[0]);
-        showToast("Đã tải ảnh danh mục lên Cloudinary!");
-      }
-    } catch (err: any) {
-      showToast(err.message || "Tải ảnh danh mục thất bại", "error");
+    if (pendingCategoryFile && newCategoryImage) {
+      URL.revokeObjectURL(newCategoryImage);
     }
+    const previewUrl = URL.createObjectURL(file);
+    setPendingCategoryFile(file);
+    setNewCategoryImage(previewUrl);
+  };
+
+  const handleRemoveCategoryImage = () => {
+    if (pendingCategoryFile && newCategoryImage) {
+      URL.revokeObjectURL(newCategoryImage);
+    }
+    setPendingCategoryFile(null);
+    setNewCategoryImage("");
   };
 
   const handleCreateCategory = async (e: React.FormEvent) => {
@@ -616,16 +690,30 @@ export default function ProductsPage() {
       return;
     }
     try {
+      let categoryImageUrl = newCategoryImage;
+      if (pendingCategoryFile) {
+        const urls = await uploadImagesMutation.mutateAsync([pendingCategoryFile]);
+        if (!urls[0]) {
+          showToast("Không nhận được đường dẫn ảnh từ Cloudinary", "error");
+          return;
+        }
+        if (newCategoryImage) {
+          URL.revokeObjectURL(newCategoryImage);
+        }
+        categoryImageUrl = urls[0];
+        setNewCategoryImage(urls[0]);
+        setPendingCategoryFile(null);
+      }
+
       await createCategoryMutation.mutateAsync({
         name: newCategoryName.trim(),
         description: newCategoryDesc.trim() || undefined,
-        image: newCategoryImage || undefined,
+        image: categoryImageUrl || undefined,
       });
       showToast(`Đã tạo danh mục "${newCategoryName}" thành công!`);
       setNewCategoryName("");
       setNewCategoryDesc("");
-      setNewCategoryImage("");
-      setCategoryModalOpen(false);
+      closeCategoryModal();
     } catch (err: any) {
       showToast(err.message || "Tạo danh mục thất bại", "error");
     }
@@ -1088,7 +1176,7 @@ export default function ProductsPage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setProductModalOpen(false)}
+                onClick={closeProductModal}
                 className="rounded-lg p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 cursor-pointer"
               >
                 <X size={18} />
@@ -1311,7 +1399,7 @@ export default function ProductsPage() {
               <div className="flex items-center justify-end gap-2.5 border-t border-gray-100 pt-3">
                 <button
                   type="button"
-                  onClick={() => setProductModalOpen(false)}
+                  onClick={closeProductModal}
                   className="rounded-lg border border-gray-200 px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-50 transition cursor-pointer"
                 >
                   Hủy
@@ -1321,7 +1409,9 @@ export default function ProductsPage() {
                   disabled={isMutating || uploadImagesMutation.isPending}
                   className="flex items-center gap-1.5 rounded-lg bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 transition cursor-pointer disabled:opacity-50"
                 >
-                  {isMutating && <Loader2 size={14} className="animate-spin" />}
+                  {(isMutating || uploadImagesMutation.isPending) && (
+                    <Loader2 size={14} className="animate-spin" />
+                  )}
                   <span>{editingProduct ? "Lưu thay đổi" : "Tạo sản phẩm"}</span>
                 </button>
               </div>
@@ -1343,7 +1433,7 @@ export default function ProductsPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setCategoryModalOpen(false)}
+                onClick={closeCategoryModal}
                 className="rounded-lg p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 cursor-pointer"
               >
                 <X size={18} />
@@ -1379,7 +1469,7 @@ export default function ProductsPage() {
                       />
                       <button
                         type="button"
-                        onClick={() => setNewCategoryImage("")}
+                        onClick={handleRemoveCategoryImage}
                         className="absolute top-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white hover:bg-red-600 cursor-pointer"
                         title="Xóa ảnh"
                       >
@@ -1431,7 +1521,7 @@ export default function ProductsPage() {
               <div className="flex items-center justify-end gap-2.5 border-t border-gray-100 pt-3">
                 <button
                   type="button"
-                  onClick={() => setCategoryModalOpen(false)}
+                  onClick={closeCategoryModal}
                   className="rounded-lg border border-gray-200 px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-50 transition cursor-pointer"
                 >
                   Hủy
@@ -1441,7 +1531,7 @@ export default function ProductsPage() {
                   disabled={createCategoryMutation.isPending || uploadImagesMutation.isPending}
                   className="flex items-center gap-1.5 rounded-lg bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 transition cursor-pointer disabled:opacity-50"
                 >
-                  {createCategoryMutation.isPending && (
+                  {(createCategoryMutation.isPending || uploadImagesMutation.isPending) && (
                     <Loader2 size={14} className="animate-spin" />
                   )}
                   <span>Tạo danh mục</span>
